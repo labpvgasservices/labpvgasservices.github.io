@@ -1,5 +1,5 @@
 # Giữ dự án Supabase gói Free không bị tạm dừng (Free tự pause nếu ~7 ngày không có truy cập).
-# Đọc Project URL + anon key ngay trong cloud.js (anon key vốn công khai), gọi 1 truy vấn nhỏ 2 lần/tuần.
+# Đọc Project URL + publishable key ngay trong cloud.js (key này vốn công khai), gọi 1 truy vấn nhỏ 2 lần/tuần.
 # Lưu ý: GitHub tự tắt lịch chạy nếu repo không có commit 60 ngày – khi đó vào tab Actions bấm Enable lại.
 name: Supabase keep-alive
 on:
@@ -11,13 +11,50 @@ permissions:
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5   # v5 chạy Node 24 (v4 dùng Node 20 đã bị khai tử)
+        with:
+          sparse-checkout: cloud.js
+          sparse-checkout-cone-mode: false
       - name: Ping Supabase
         run: |
-          URL=$(grep -oP 'url:\s*"\Khttps://[^"]+' cloud.js || true)
-          KEY=$(grep -oP 'key:\s*"\K[^"]+' cloud.js || true)
-          if [ -z "$URL" ] || [ -z "$KEY" ]; then echo "cloud.js chưa có CONFIG – bỏ qua"; exit 0; fi
-          code=$(curl -s -o /dev/null -w "%{http_code}" "$URL/rest/v1/profiles?select=id&limit=1" -H "apikey: $KEY")
-          echo "HTTP $code"
-          [ "$code" = "200" ]
+          set -u
+          URL=$(grep -oP 'url:\s*"\Khttps://[^"]+' cloud.js | head -1 || true)
+          KEY=$(grep -oP 'key:\s*"\K[^"]+' cloud.js | head -1 || true)
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then
+            echo "::error::Không đọc được url/key trong CONFIG của cloud.js – kiểm tra lại file cloud.js."
+            exit 1
+          fi
+          HOST=${URL#https://}; HOST=${HOST%%/*}
+          echo "Project host: $HOST"
+
+          # 1) Kiểm tra DNS trước, thử lại vài lần phòng lỗi DNS tạm thời của runner
+          ok=0
+          for i in 1 2 3 4 5; do
+            if getent hosts "$HOST" >/dev/null; then ok=1; break; fi
+            echo "DNS chưa phân giải được $HOST (lần $i/5), chờ 20 s…"; sleep 20
+          done
+          if [ "$ok" != 1 ]; then
+            echo "::error::Không phân giải được tên miền $HOST sau 5 lần thử. Supabase xoá DNS của project khi project bị PAUSE hoặc bị XOÁ. Vào https://supabase.com/dashboard/project/${HOST%%.*} – nếu thấy 'Paused' thì bấm 'Restore project', chờ vài phút rồi chạy lại workflow này (Actions › Supabase keep-alive › Run workflow)."
+            exit 1
+          fi
+
+          # 2) Gọi 1 truy vấn nhỏ, có retry
+          set +e
+          code=$(curl -sS -o /tmp/body.txt -w "%{http_code}" \
+            --retry 4 --retry-delay 15 --retry-all-errors --connect-timeout 20 --max-time 60 \
+            "$URL/rest/v1/profiles?select=id&limit=1" -H "apikey: $KEY")
+          rc=$?
+          set -e
+          echo "curl exit=$rc  HTTP $code"
+          if [ "$rc" != 0 ]; then
+            echo "::error::curl lỗi exit code $rc khi gọi $HOST (xem https://curl.se/docs/manpage.html#EXIT)."
+            exit 1
+          fi
+          if [ "$code" != "200" ]; then
+            head -c 500 /tmp/body.txt; echo
+            echo "::error::Supabase trả về HTTP $code (mong đợi 200). 401/403: key trong cloud.js sai hoặc đã bị thu hồi; 404: bảng profiles không còn; 5xx: project đang khởi động lại hoặc lỗi phía Supabase."
+            exit 1
+          fi
+          echo "OK – Supabase đã được ping."
